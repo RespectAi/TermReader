@@ -21,8 +21,12 @@ CURATED_EDGE_VOICES: list[tuple[str, str]] = [
     ("en-US-EmmaMultilingualNeural", "Emma Multilingual (Clear Female)"),
     ("en-GB-SoniaNeural", "Sonia (UK Female)"),
     ("en-US-AriaNeural", "Aria (US Female)"),
-    ("en-AU-WilliamNeural", "William (AU Male)"),
+    ("en-AU-WilliamMultilingualNeural", "William Multilingual (AU Male)"),
 ]
+
+LEGACY_VOICE_ALIASES: dict[str, str] = {
+    "en-AU-WilliamNeural": "en-AU-WilliamMultilingualNeural",
+}
 
 SPEED_STEPS: list[float] = [0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0]
 
@@ -110,6 +114,10 @@ class AppConfig:
             return cls()
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in raw.items() if k in valid_fields}
+        if "voice" in filtered:
+            filtered["voice"] = LEGACY_VOICE_ALIASES.get(
+                str(filtered["voice"]), filtered["voice"]
+            )
         return cls(**filtered)
 
 

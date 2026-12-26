@@ -12,8 +12,8 @@ TermReader works automatically across **any CLI agent or shell inside Windows Te
 - **Smart Auto-Detect & Live-Append Streaming:** Reads your highlighted text selection first; otherwise detects the latest agent reply or command output above TUI input boxes, spinners, and model footers, and appends newly streamed paragraphs as an agent finishes writing.
 - **Smart Prose Mode:** Cleans Markdown syntax and ASCII box borders, unwraps terminal hard-wraps, skips verbose agent thinking blocks and tool-call logs, strips sequential artifact line-number gutters, shortens verbose paths/URLs, and replaces long code blocks (`>= 5` lines) with a brief spoken cue — with a 1-click **Prose / All** toggle.
 - **Natural Online Voices + Synchronized Offline Fallback:**
-  - Streams Microsoft Edge Neural voices (including `Andrew`, `Ava`, `Brian`, `Emma` Multilingual Neural, `Ryan`, `Sonia`, `Aria`, and `William`) with native millisecond `WordBoundary` timestamps.
-  - Automatically falls back to fast local Windows 11 OneCore / SAPI5 voices when offline, parsing SAPI5's native WAV `EVNT` chunk for accurate word-level highlight sync, with a 1-click **`Offline ↻`** reconnect button.
+  - Streams Microsoft Edge Neural voices (including `Andrew`, `Ava`, `Brian`, `Emma`, and `William` Multilingual Neural, plus `Ryan`, `Sonia`, and `Aria`) with native millisecond `WordBoundary` timestamps.
+  - Automatically retries transient drops, falls back to another online Edge Neural voice if Microsoft drops a specific voice, and falls back to fast local Windows 11 OneCore / SAPI5 voices when offline (parsing SAPI5's native WAV `EVNT` chunk for accurate word-level highlight sync), with automatic background online recovery and a 1-click **`Offline ↻`** reconnect button.
 - **Dictation-Safe Microphone Guard:** Automatically pauses speech if Windows reports an active microphone so voice dictation never picks up TermReader's audio.
 - **Tab & Window Lifecycle Awareness:** Stops reading automatically if you close the source terminal window or tab, and hides the terminal overlay while keeping audio playing if you switch to another tab.
 - **Docked Reader Drawer & `.md` Artifact Support:** Pop out a side Reader Drawer (`📖` or `Ctrl+Alt+D`), click any sentence to seek, or open/drag-and-drop any Markdown file. Detected `.md` artifact paths also appear as 1-click chips on the pill.
@@ -64,6 +64,9 @@ uv run term-reader --open-artifact path\to\document.md
 ## Configuration
 
 Settings are saved automatically in `%APPDATA%\TermReader\config.json` (voice, speed, Smart Prose Mode, skip agent thoughts, microphone auto-pause, highlight preset, auto-scroll, live-append, and recent artifacts).
+
+> [!TIP]
+> **Voice Stability:** Lighter or standard voices (such as `Ava`, `Emma`, `Aria`, `Ryan`, `Sonia`, or the built-in local Windows OneCore / SAPI5 system voices on your machine) are generally more stable and less prone to server-side connection drops than heavier or higher-load HD / Multilingual neural voices (such as `Andrew Multilingual`). If you experience occasional reconnects or offline fallbacks, switching to a lighter voice like `Ava`, `Emma`, `Aria`, or `Ryan` typically provides the most reliable playback.
 
 ## Project Structure
 

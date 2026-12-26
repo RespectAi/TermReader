@@ -160,3 +160,195 @@ def test_pipeline_recovers_to_online_on_retry_now_and_fresh_session(
     pipe.shutdown()
 
 
+def test_edge_engine_closes_connector_and_falls_back_on_voice_drop(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+    import edge_tts
+    from term_reader.tts.edge_engine import synthesize_edge_clip
+
+    class ConnectionClosedBeforeAudio(Exception):
+        pass
+
+    created_connectors = []
+    seen_voices: list[str] = []
+    seen_max_retries: list[object] = []
+
+    class FakeCommunicate:
+        def __init__(
+            self,
+            text: str,
+            voice: str = "",
+            *,
+            rate: str = "+0%",
+            boundary: str = "SentenceBoundary",
+            connector=None,
+            connect_timeout: int = 10,
+            receive_timeout: int = 60,
+            max_retries: int = 2,
+        ) -> None:
+            self.voice = voice
+            seen_voices.append(voice)
+            seen_max_retries.append(max_retries)
+            if connector is not None:
+                created_connectors.append(connector)
+
+        async def stream(self):
+            if self.voice == "en-US-AndrewMultilingualNeural":
+                raise ConnectionClosedBeforeAudio("close code 1006")
+            yield {"type": "audio", "data": b"ID3fake-mp3-audio-bytes"}
+            yield {
+                "type": "WordBoundary",
+                "text": "Hello",
+                "offset": 0,
+                "duration": 2_500_000,
+            }
+
+    monkeypatch.setattr(edge_tts, "Communicate", FakeCommunicate)
+
+    sents = clean_grid_lines([GridLine(row=0, text="Hello online fallback.")])
+    out_mp3 = tmp_path / "fallback.mp3"
+    clip = asyncio.run(
+        synthesize_edge_clip(
+            sents[0],
+            out_mp3,
+            voice="en-US-AndrewMultilingualNeural",
+            speed=1.15,
+            max_attempts=3,
+        )
+    )
+    assert clip.engine == "edge"
+    assert out_mp3.is_file()
+    assert seen_max_retries == [0, 0, 0]
+    assert seen_voices == [
+        "en-US-AndrewMultilingualNeural",
+        "en-US-AndrewMultilingualNeural",
+        "en-US-BrianMultilingualNeural",
+    ]
+    assert len(created_connectors) == 3
+    assert all(conn.closed for conn in created_connectors)
+
+
+def test_pipeline_voice_change_while_idle_clears_offline_mode() -> None:
+    import time
+    from PySide6.QtWidgets import QApplication
+    from term_reader.tts.pipeline import TTSPipeline
+
+    _app = QApplication.instance() or QApplication([])
+    pipe = TTSPipeline()
+    try:
+        pipe.configure("en-US-AndrewMultilingualNeural", 1.15, volume=0.0)
+        assert pipe.state == "idle"
+        pipe._edge_offline_until = time.monotonic() + 30.0
+        pipe.configure("en-US-EmmaMultilingualNeural", 1.15, volume=0.0)
+        assert pipe._edge_offline_until == 0.0
+    finally:
+        pipe.shutdown()
+
+
+def test_pipeline_stale_probe_cannot_clobber_manual_retry_online(monkeypatch) -> None:
+    import asyncio
+    import threading
+    import time
+    from PySide6.QtWidgets import QApplication
+    from term_reader.tts.pipeline import TTSPipeline
+
+    _app = QApplication.instance() or QApplication([])
+    pipe = TTSPipeline()
+    probe_started = threading.Event()
+    probe_finished = threading.Event()
+
+    async def slow_failing_probe(*args, **kwargs):
+        probe_started.set()
+        try:
+            await asyncio.sleep(0.4)
+            raise TimeoutError("Stale probe failed")
+        finally:
+            probe_finished.set()
+
+    monkeypatch.setattr("term_reader.tts.pipeline.synthesize_edge_clip", slow_failing_probe)
+
+    try:
+        pipe.configure("en-US-AndrewMultilingualNeural", 1.15, volume=0.0)
+        pipe._edge_offline_until = time.monotonic() - 1.0
+        pipe._maybe_spawn_edge_probe(pipe._voice, pipe._speed)
+        assert probe_started.wait(timeout=2.0)
+
+        # User manually clicks Offline retry while the old probe is still in flight
+        pipe.retry_online_now()
+        assert pipe._edge_offline_until == 0.0
+        assert probe_finished.wait(timeout=2.0)
+        time.sleep(0.05)
+        assert pipe._edge_offline_until == 0.0
+    finally:
+        pipe.shutdown()
+
+
+def test_pipeline_timer_probe_auto_recovers_and_refreshes_future_lookahead(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+    from term_reader.tts.models import SynthesizedClip, WordTiming
+    from term_reader.tts.pipeline import TTSPipeline
+
+    _app = QApplication.instance() or QApplication([])
+    pipe = TTSPipeline()
+    pipe.INITIAL_OFFLINE_BACKOFF_SEC = 0.2
+    pipe._edge_backoff_sec = 0.2
+    pipe.configure("en-US-AndrewMultilingualNeural", 1.15, volume=0.0)
+
+    sents = clean_grid_lines([
+        GridLine(row=0, text="First sentence while offline."),
+        GridLine(row=1, text="Second sentence should refresh online."),
+        GridLine(row=2, text="Third sentence should also refresh online."),
+    ])
+    dummy_wav = tmp_path / "dummy_recovered.wav"
+    base_clip = synthesize_sapi_clip(sents[0], dummy_wav, "en-GB", 1.15)
+
+    online_ok = {"ready": False}
+
+    async def toggle_edge(sentence, output_path, **kwargs):
+        if not online_ok["ready"]:
+            raise TimeoutError("Temporarily offline")
+        return SynthesizedClip(
+            sentence_index=sentence.index,
+            audio_path=base_clip.audio_path,
+            duration_ms=base_clip.duration_ms,
+            words=[WordTiming("Recovered", 0, 200, 0, 9)],
+            engine="edge",
+            native_rate=1.15,
+        )
+
+    monkeypatch.setattr("term_reader.tts.pipeline.synthesize_edge_clip", toggle_edge)
+
+    loop = QEventLoop()
+    refreshed_online_indices: list[int] = []
+
+    def on_ready(_gen: int, idx: int, clip) -> None:
+        if clip.engine == "sapi" and idx == 0:
+            # All 3 sentences are buffered quickly in SAPI; flip Edge back online and
+            # wait for the single-shot recovery timer to auto-probe & refresh idx >= 1.
+            online_ok["ready"] = True
+        elif clip.engine == "edge" and idx >= 1:
+            refreshed_online_indices.append(idx)
+            if len(refreshed_online_indices) >= 2:
+                pipe.stop()
+                loop.quit()
+
+    pipe._clip_ready.connect(on_ready)
+    guard = QTimer()
+    guard.setSingleShot(True)
+    guard.timeout.connect(loop.quit)
+    guard.start(5000)
+
+    try:
+        pipe.start_sentences(sents)
+        loop.exec()
+        assert pipe._edge_offline_until == 0.0
+        assert set(refreshed_online_indices) >= {1, 2}
+    finally:
+        guard.stop()
+        pipe.shutdown()
+
+

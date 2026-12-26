@@ -43,10 +43,12 @@ class TTSPipeline(QObject):
 
     _clip_ready = Signal(int, int, object)   # (generation, sentence_idx, SynthesizedClip)
     _clip_failed = Signal(int, int, str)     # (generation, sentence_idx, error_msg)
+    _offline_entered = Signal(float)         # delay_sec until next probe (<= 0 stops timer)
+    _edge_recovered = Signal(int)            # offline_epoch that recovered online
 
     LOOKAHEAD = 4
     AUDIO_SYNC_LEAD_MS = 45
-    INITIAL_OFFLINE_BACKOFF_SEC = 15.0
+    INITIAL_OFFLINE_BACKOFF_SEC = 10.0
     MAX_OFFLINE_BACKOFF_SEC = 30.0
 
     def __init__(self, parent: QObject | None = None) -> None:
@@ -66,9 +68,12 @@ class TTSPipeline(QObject):
         self._in_flight: set[int] = set()
         self._current_clip: SynthesizedClip | None = None
         self._last_word_key: tuple[int, int] | None = None
+        self._offline_lock = threading.Lock()
+        self._offline_epoch: int = 0
         self._edge_offline_until: float = 0.0
         self._edge_backoff_sec: float = self.INITIAL_OFFLINE_BACKOFF_SEC
         self._edge_probe_running: bool = False
+        self._probe_task: asyncio.Task | None = None
         self._pending_mic_hold: bool = False
         self._can_play_check: Callable[[], bool] | None = None
 
@@ -94,8 +99,15 @@ class TTSPipeline(QObject):
         self._tick_timer.setInterval(16)
         self._tick_timer.timeout.connect(self._on_tick)
 
+        # Single-shot timer to auto-probe Edge TTS recovery even on short sessions or while idle
+        self._offline_probe_timer = QTimer(self)
+        self._offline_probe_timer.setSingleShot(True)
+        self._offline_probe_timer.timeout.connect(self._on_offline_probe_timer)
+
         self._clip_ready.connect(self._handle_clip_ready)
         self._clip_failed.connect(self._handle_clip_failed)
+        self._offline_entered.connect(self._schedule_offline_probe_timer)
+        self._edge_recovered.connect(self._handle_edge_recovered)
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
@@ -116,10 +128,15 @@ class TTSPipeline(QObject):
     def retry_online_now(self) -> None:
         """Immediately clear offline mode and switch active playback back to Online Edge Neural."""
         self._force_offline = False
-        self._mark_edge_online()
+        self._mark_edge_online(bump_epoch=True)
+        self._offline_probe_timer.stop()
         if self._state in ("playing", "paused", "loading") and self._sentences:
             cur = self._current_idx
             was_paused = self._state == "paused"
+            self._player.stop()
+            self._tick_timer.stop()
+            self._current_clip = None
+            self._last_word_key = None
             self._invalidate_cache_from(cur)
             if not was_paused:
                 self._start_or_wait_current()
@@ -148,14 +165,20 @@ class TTSPipeline(QObject):
         self._volume = max(0.0, min(1.0, volume))
         self._audio_output.setVolume(self._volume)
 
+        if voice_changed:
+            # Explicitly picking a new voice resets offline backoff even while idle/finished
+            self._mark_edge_online(bump_epoch=True)
+            self._offline_probe_timer.stop()
+
         if self._state in ("playing", "paused", "loading"):
             if voice_changed:
-                # Explicitly picking a new voice resets offline backoff so Edge is retried immediately
-                self._edge_offline_until = 0.0
-                self._edge_backoff_sec = self.INITIAL_OFFLINE_BACKOFF_SEC
                 # Re-synthesize current and queued sentences with new voice
                 cur = self._current_idx
                 was_paused = self._state == "paused"
+                self._player.stop()
+                self._tick_timer.stop()
+                self._current_clip = None
+                self._last_word_key = None
                 self._invalidate_cache_from(cur)
                 if not was_paused:
                     self._start_or_wait_current()
@@ -173,8 +196,10 @@ class TTSPipeline(QObject):
             self._set_state("idle")
             return
         # On a fresh read session, if offline cooldown already expired, give Edge Neural a fresh try!
-        if self._edge_offline_until > 0.0 and time.monotonic() >= self._edge_offline_until:
-            self._mark_edge_online()
+        with self._offline_lock:
+            expired = self._edge_offline_until > 0.0 and time.monotonic() >= self._edge_offline_until
+        if expired:
+            self._mark_edge_online(bump_epoch=True)
         self._sentences = list(sentences)
         self._current_idx = max(0, min(start_index, len(self._sentences) - 1))
         self._generation += 1
@@ -289,6 +314,8 @@ class TTSPipeline(QObject):
             self._set_state("idle")
 
     def shutdown(self) -> None:
+        self._offline_probe_timer.stop()
+        self._cancel_probe_async()
         self.stop(emit_idle=False)
         try:
             self._loop.call_soon_threadsafe(self._loop.stop)
@@ -330,25 +357,89 @@ class TTSPipeline(QObject):
             if self._loop.is_running():
                 self._loop.call_soon_threadsafe(_spawn)
 
-    def _mark_edge_offline(self) -> None:
-        now = time.monotonic()
-        self._edge_offline_until = now + self._edge_backoff_sec
-        self._edge_backoff_sec = min(self.MAX_OFFLINE_BACKOFF_SEC, self._edge_backoff_sec * 2.0)
+    def _cancel_probe_async(self) -> None:
+        """Cancel any in-flight Edge recovery probe task cleanly."""
+        with self._offline_lock:
+            self._edge_probe_running = False
 
-    def _mark_edge_online(self) -> None:
-        self._edge_offline_until = 0.0
-        self._edge_backoff_sec = self.INITIAL_OFFLINE_BACKOFF_SEC
+        def _cancel() -> None:
+            task = self._probe_task
+            self._probe_task = None
+            if task is not None and not task.done():
+                task.cancel()
+
+        if self._loop.is_running():
+            self._loop.call_soon_threadsafe(_cancel)
+
+    def _mark_edge_offline(self, expected_epoch: int | None = None) -> bool:
+        with self._offline_lock:
+            if expected_epoch is not None and expected_epoch != self._offline_epoch:
+                return False
+            delay = self._edge_backoff_sec
+            self._edge_offline_until = time.monotonic() + delay
+            self._edge_backoff_sec = min(self.MAX_OFFLINE_BACKOFF_SEC, self._edge_backoff_sec * 2.0)
+        try:
+            self._offline_entered.emit(delay)
+        except RuntimeError:
+            pass
+        return True
+
+    def _mark_edge_online(self, bump_epoch: bool = True) -> None:
+        with self._offline_lock:
+            self._edge_offline_until = 0.0
+            self._edge_backoff_sec = self.INITIAL_OFFLINE_BACKOFF_SEC
+            if bump_epoch:
+                self._offline_epoch += 1
+        if bump_epoch:
+            self._cancel_probe_async()
+        try:
+            self._offline_entered.emit(0.0)
+        except RuntimeError:
+            pass
+
+    def _schedule_offline_probe_timer(self, delay_sec: float) -> None:
+        if delay_sec <= 0.0:
+            self._offline_probe_timer.stop()
+            return
+        self._offline_probe_timer.start(max(100, int(delay_sec * 1000) + 100))
+
+    def _on_offline_probe_timer(self) -> None:
+        with self._offline_lock:
+            should_probe = (
+                not self._force_offline
+                and self._edge_offline_until > 0.0
+                and time.monotonic() >= self._edge_offline_until
+            )
+        if should_probe:
+            self._maybe_spawn_edge_probe(self._voice, self._speed)
+
+    def _handle_edge_recovered(self, epoch: int) -> None:
+        with self._offline_lock:
+            if epoch != self._offline_epoch:
+                return
+            self._edge_offline_until = 0.0
+            self._edge_backoff_sec = self.INITIAL_OFFLINE_BACKOFF_SEC
+        self._offline_probe_timer.stop()
+        if self._state in ("playing", "paused", "loading") and self._sentences:
+            # Refresh future lookahead clips so the very next sentence uses Online Edge Neural
+            self._invalidate_cache_from(self._current_idx + 1)
+            self._schedule_lookahead()
+        elif self._active_engine != "edge":
+            self._active_engine = "edge"
+            self.engine_changed.emit("edge")
 
     def _maybe_spawn_edge_probe(self, voice: str, speed: float) -> None:
         """Probe Edge TTS recovery in the background WITHOUT blocking offline sentence playback."""
-        if (
-            self._force_offline
-            or self._edge_probe_running
-            or self._edge_offline_until <= 0.0
-            or time.monotonic() < self._edge_offline_until
-        ):
-            return
-        self._edge_probe_running = True
+        with self._offline_lock:
+            if (
+                self._force_offline
+                or self._edge_probe_running
+                or self._edge_offline_until <= 0.0
+                or time.monotonic() < self._edge_offline_until
+            ):
+                return
+            self._edge_probe_running = True
+            probe_epoch = self._offline_epoch
 
         async def _probe() -> None:
             probe_path = self._temp_dir / "_edge_probe.mp3"
@@ -364,22 +455,48 @@ class TTSPipeline(QObject):
                     probe_path,
                     voice=voice,
                     speed=speed,
-                    timeout_sec=15.0,
+                    timeout_sec=16.0,
                     max_attempts=2,
                 )
-                logger.info("Edge TTS recovered — switching back to online Neural voice.")
-                self._mark_edge_online()
-            except Exception:
-                self._mark_edge_offline()
+                with self._offline_lock:
+                    still_valid = probe_epoch == self._offline_epoch
+                    if still_valid:
+                        self._edge_offline_until = 0.0
+                        self._edge_backoff_sec = self.INITIAL_OFFLINE_BACKOFF_SEC
+                if still_valid:
+                    logger.info("Edge TTS recovered — switching back to online Neural voice.")
+                    try:
+                        self._edge_recovered.emit(probe_epoch)
+                    except RuntimeError:
+                        pass
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning(
+                    "Edge TTS recovery probe failed (%s: %s) — staying offline",
+                    type(exc).__name__,
+                    exc,
+                )
+                self._mark_edge_offline(expected_epoch=probe_epoch)
             finally:
                 try:
                     probe_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-                self._edge_probe_running = False
+                cur_task = asyncio.current_task()
+                if self._probe_task is cur_task:
+                    self._probe_task = None
+                with self._offline_lock:
+                    self._edge_probe_running = False
+
+        def _start_probe() -> None:
+            self._probe_task = self._loop.create_task(_probe())
 
         if self._loop.is_running():
-            self._loop.call_soon_threadsafe(lambda: self._loop.create_task(_probe()))
+            self._loop.call_soon_threadsafe(_start_probe)
+        else:
+            with self._offline_lock:
+                self._edge_probe_running = False
 
     async def _synth_task(
         self, gen: int, sentence: SpokenSentence, voice: str, speed: float
@@ -388,7 +505,9 @@ class TTSPipeline(QObject):
             return
         # When already known offline, go STRAIGHT to fast local OneCore (~160 ms) and check
         # online recovery in a separate non-blocking background probe — zero 5s stall between sentences!
-        in_offline_mode = self._edge_offline_until > 0.0
+        with self._offline_lock:
+            in_offline_mode = self._edge_offline_until > 0.0
+            epoch = self._offline_epoch
         use_edge = not self._force_offline and not in_offline_mode
         if in_offline_mode:
             self._maybe_spawn_edge_probe(voice, speed)
@@ -403,18 +522,27 @@ class TTSPipeline(QObject):
                             return
                         # Re-check AFTER acquiring semaphore: if an earlier sentence just failed
                         # and switched to offline mode, skip Edge immediately (0 ms wait!).
-                        if self._edge_offline_until > 0.0:
+                        with self._offline_lock:
+                            now_offline = self._edge_offline_until > 0.0
+                            epoch = self._offline_epoch
+                        if now_offline:
                             use_edge = False
                         else:
                             clip = await synthesize_edge_clip(
                                 sentence, mp3_path, voice=voice, speed=speed
                             )
-                            self._mark_edge_online()
+                            with self._offline_lock:
+                                was_offline = self._edge_offline_until > 0.0
+                            if was_offline:
+                                self._mark_edge_online(bump_epoch=False)
                 else:
                     clip = await synthesize_edge_clip(
                         sentence, mp3_path, voice=voice, speed=speed
                     )
-                    self._mark_edge_online()
+                    with self._offline_lock:
+                        was_offline = self._edge_offline_until > 0.0
+                    if was_offline:
+                        self._mark_edge_online(bump_epoch=False)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -425,7 +553,7 @@ class TTSPipeline(QObject):
                     type(exc).__name__,
                     exc,
                 )
-                self._mark_edge_offline()
+                self._mark_edge_offline(expected_epoch=epoch)
 
         if gen != self._generation:
             return
